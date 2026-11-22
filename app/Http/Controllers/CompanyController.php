@@ -26,6 +26,11 @@ class CompanyController extends Controller
 
     public function store(Request $request)
     {
+        $user = auth()->user();
+        if (! $user || ! $user->isAdminPlatform()) {
+            abort(403, 'Akses ditolak. Hanya Administrator Platform yang berwenang mendaftarkan perusahaan baru.');
+        }
+
         $request->merge(['code' => strtoupper((string) $request->input('code'))]);
 
         $validated = $request->validate([
@@ -44,8 +49,8 @@ class CompanyController extends Controller
                 ->with('error', 'Gagal menyiapkan data StarDust: '.$e->getMessage());
         }
 
-        return redirect()->route('companies.index')
-            ->with('success', "Perusahaan '{$company->name}' berhasil dibuat.");
+        return redirect()->route('platform.dashboard')
+            ->with('success', "Perusahaan '{$company->name}' berhasil dibuat dan disiapkan di StarDust Engine.");
     }
 
     public function select(Company $company)

@@ -3,49 +3,39 @@
 namespace App\Http\Controllers;
 
 use App\Models\User;
+use App\Repositories\WarehouseRepository;
 use App\Support\Tenant;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\Rule;
-use StarDust\Read\EntryQuery;
-use StarDust\StarDust;
 
 class WarehouseStaffController extends Controller
 {
     public function __construct(
-        private readonly StarDust $stardust
+        private readonly WarehouseRepository $warehouseRepository
     ) {}
 
     public function index()
     {
         $authUser = auth()->user();
-        $warehouses = $this->getWarehouseList();
-
-        if ($authUser && $authUser->isAdminGudang()) {
-            $assignedWhIds = DB::table('warehouse_staff')
-                ->where('user_id', $authUser->id)
-                ->pluck('warehouse_id')
-                ->map(fn ($id) => (int) $id)
-                ->toArray();
-            if (empty($assignedWhIds) && $authUser->id_warehouse) {
-                $assignedWhIds = [(int) $authUser->id_warehouse];
-            }
-            $warehouses = $warehouses->whereIn('id', $assignedWhIds)->values();
-        }
+        $tenantId = Tenant::id();
+        $warehouses = $authUser
+            ? $this->warehouseRepository->listForUser($authUser, $tenantId)
+            : $this->warehouseRepository->listForTenant($tenantId);
 
         $staffList = User::whereNotIn('role', ['admin_platform', 'admin', 'admin_perusahaan'])
-            ->where('company_id', Tenant::id())
+            ->where('company_id', $tenantId)
             ->get();
 
         $assignments = DB::table('warehouse_staff')
             ->join('users', 'users.id', '=', 'warehouse_staff.user_id')
-            ->where('users.company_id', Tenant::id())
+            ->where('users.company_id', $tenantId)
             ->select('warehouse_staff.warehouse_id', 'users.id as user_id', 'users.name')
             ->get()
             ->groupBy('warehouse_id');
 
         $usersWithWarehouseCol = User::whereNotNull('id_warehouse')
-            ->where('company_id', Tenant::id())
+            ->where('company_id', $tenantId)
             ->get()
             ->groupBy('id_warehouse');
 
@@ -82,23 +72,18 @@ class WarehouseStaffController extends Controller
     public function update(Request $request, $warehouseId)
     {
         $authUser = auth()->user();
+        $tenantId = Tenant::id();
+
         if ($authUser && $authUser->isAdminGudang()) {
-            $assignedWhIds = DB::table('warehouse_staff')
-                ->where('user_id', $authUser->id)
-                ->pluck('warehouse_id')
-                ->map(fn ($id) => (int) $id)
-                ->toArray();
-            if (empty($assignedWhIds) && $authUser->id_warehouse) {
-                $assignedWhIds = [(int) $authUser->id_warehouse];
-            }
-            if (! $this->getWarehouseList()->contains('id', (int) $warehouseId)) {
-                abort(404, 'Gudang tidak ditemukan pada perusahaan ini.');
+            $userWarehouses = $this->warehouseRepository->listForUser($authUser, $tenantId);
+            if (! $userWarehouses->contains('id', (int) $warehouseId)) {
+                abort(404, 'Gudang tidak ditemukan pada penugasan Anda.');
             }
         }
 
         $request->validate([
             'staff_ids' => 'array',
-            'staff_ids.*' => [Rule::exists('users', 'id')->where('company_id', Tenant::id())],
+            'staff_ids.*' => [Rule::exists('users', 'id')->where('company_id', $tenantId)],
         ]);
 
         $staffIds = array_map('intval', $request->input('staff_ids', []));
@@ -119,42 +104,16 @@ class WarehouseStaffController extends Controller
 
         // Sync id_warehouse attribute on User model for consistency
         $allStaff = User::whereNotIn('role', ['admin_platform', 'admin', 'admin_perusahaan'])
-            ->where('company_id', Tenant::id())
+            ->where('company_id', $tenantId)
             ->get();
         foreach ($allStaff as $st) {
             $firstWh = DB::table('warehouse_staff')->where('user_id', $st->id)->value('warehouse_id');
             $st->update(['id_warehouse' => $firstWh ? (int) $firstWh : null]);
         }
 
-        $warehouse = collect($this->getWarehouseList())->firstWhere('id', (int) $warehouseId);
+        $warehouse = $this->warehouseRepository->findInTenant($tenantId, (int) $warehouseId);
         $warehouseName = $warehouse->name ?? $warehouse->fields['name'] ?? 'Gudang';
 
         return redirect()->route('staff.index')->with('success', "Akses staff untuk {$warehouseName} berhasil diperbarui.");
-    }
-
-    /**
-     * Ambil daftar gudang dari StarDust lewat method read().
-     */
-    private function getWarehouseList()
-    {
-        $tenantId = Tenant::id();
-        $models = $this->stardust->listModels($tenantId);
-        $gudangModel = collect($models)->firstWhere('name', config('stardust.warehouse_model_name', 'gudang'));
-
-        if (! $gudangModel) {
-            return collect();
-        }
-
-        $page = $this->stardust->read(new EntryQuery(
-            tenantId: $tenantId,
-            modelId: $gudangModel->modelId,
-        ));
-
-        return collect($page->rows)->map(function ($row) {
-            $obj = (object) array_merge(['id' => $row->id], $row->fields);
-            $obj->fields = $row->fields;
-
-            return $obj;
-        });
     }
 }

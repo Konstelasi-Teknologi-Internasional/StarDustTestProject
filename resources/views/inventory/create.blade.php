@@ -1,12 +1,12 @@
 @extends('layouts.app')
 
-@section('title', 'Registrasi Barang Baru - ' . ($activeWarehouse->name ?? 'Gudang') . ' • StarDust')
+@section('title', 'Tambah Barang Baru - ' . ($activeWarehouse->name ?? 'Gudang') . ' • StarDust')
 
 @section('content')
 <div class="page-header">
     <div>
-        <h1 class="page-title">Registrasi Barang Baru</h1>
-        <p class="page-subtitle">Pencatatan ke {{ $activeWarehouse->name ?? 'Gudang' }} via StarDust Engine</p>
+        <h1 class="page-title">Tambah Barang Baru</h1>
+        <p class="page-subtitle">Penambahan data barang ke {{ $activeWarehouse->name ?? 'Gudang' }} via StarDust Engine</p>
     </div>
     <a href="{{ route('inventory.index', ['warehouse' => $warehouseId]) }}" class="btn btn-secondary" id="btn-back-to-index">
         ← Kembali ke Ledger
@@ -187,7 +187,7 @@
         <div style="display: flex; gap: 1rem; justify-content: flex-end; padding-top: 1rem; border-top: 1px solid var(--border-color);">
             <a href="{{ route('inventory.index', ['warehouse' => $warehouseId]) }}" class="btn btn-secondary">Batal</a>
             <button type="submit" class="btn btn-primary" id="btn-submit-create">
-                Simpan Barang
+                + Tambah Barang
             </button>
         </div>
     </form>

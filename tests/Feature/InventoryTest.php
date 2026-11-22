@@ -30,7 +30,7 @@ class InventoryTest extends TestCase
         $this->artisan('inventory:setup', ['--seed' => true]);
         $this->seed(UserSeeder::class);
 
-        $admin = User::whereIn('role', ['admin_platform', 'admin'])->first();
+        $admin = User::where('role', 'admin_perusahaan')->first();
         $this->actingAs($admin);
     }
 
@@ -200,5 +200,41 @@ class InventoryTest extends TestCase
         $response = $this->get('/inventory?warehouse=1&per_page=50');
         $response->assertStatus(200);
         $response->assertSee('50 / hal');
+    }
+
+    public function test_admin_platform_cannot_create_or_mutate_inventory_items(): void
+    {
+        $adminPlatform = User::where('role', 'admin_platform')->first();
+        $this->actingAs($adminPlatform);
+
+        // Cannot access create form
+        $this->get('/inventory/create?warehouse=1')->assertStatus(403);
+
+        // Cannot store new item
+        $this->post('/inventory', [
+            'warehouse' => 1,
+            'name' => 'Item Illegal',
+            'sku' => 'ILL-001',
+            'category' => 'Elektronik',
+            'quantity' => 10,
+            'price' => 1000,
+            'unit' => 'Pcs',
+            'supplier' => 'PT Test',
+            'location' => 'Rak A',
+            'min_stock' => 1,
+        ])->assertStatus(403);
+
+        // Cannot bulk import
+        $this->post('/inventory/bulk-import?warehouse=1', [
+            'count' => 10,
+            'mode' => 'sync',
+        ])->assertStatus(403);
+
+        // Cannot stock in / stock out
+        $this->post('/inventory/1/stock-in?warehouse=1', ['amount' => 1])->assertStatus(403);
+        $this->post('/inventory/1/stock-out?warehouse=1', ['amount' => 1])->assertStatus(403);
+
+        // Cannot delete
+        $this->delete('/inventory/1?warehouse=1')->assertStatus(403);
     }
 }

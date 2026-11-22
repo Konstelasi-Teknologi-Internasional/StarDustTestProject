@@ -26,6 +26,21 @@ class Warehouse extends Model
     public $timestamps = false;
 
     /**
+     * Perlindungan LSP: Warehouse adalah virtual Eloquent model untuk relasi pivot.
+     * Operasi tulis entitas gudang harus melalui StarDust / WarehouseController,
+     * bukan melalui Eloquent save/delete agar tabel pivot tidak rusak.
+     */
+    public function save(array $options = []): bool
+    {
+        throw new \BadMethodCallException('Data gudang dikelola melalui StarDust Engine, bukan persistensi Eloquent SQL.');
+    }
+
+    public function delete(): ?bool
+    {
+        throw new \BadMethodCallException('Penghapusan gudang dikelola melalui StarDust Engine, bukan persistensi Eloquent SQL.');
+    }
+
+    /**
      * Semua user yang terdaftar di gudang ini (admin gudang + staf).
      *
      * @return BelongsToMany<User>

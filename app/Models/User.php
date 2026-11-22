@@ -122,12 +122,56 @@ class User extends Authenticatable
     }
 
     /**
-     * True jika user terbatas pada lingkup perusahaan tertentu
-     * (bukan Admin Platform).
+     * Dapatkan rute dashboard utama berdasarkan peran pengguna.
+     */
+    public function dashboardRoute(): string
+    {
+        if ($this->isAdminPlatform()) {
+            return route('platform.dashboard');
+        }
+
+        if ($this->isAdminPerusahaan()) {
+            return route('company.dashboard');
+        }
+
+        return route('inventory.index');
+    }
+
+    /**
+     * True jika user dibatasi pada lingkup gudang penugasan tertentu
+     * (Admin Gudang & Staff Gudang).
      */
     public function isWarehouseScoped(): bool
     {
-        return $this->role?->isWarehouseScoped() ?? true;
+        return $this->role?->isWarehouseScoped() ?? false;
+    }
+
+    /**
+     * Cek apakah user memiliki salah satu dari peran yang diberikan.
+     */
+    public function hasRole(string|UserRole ...$roles): bool
+    {
+        if (! $this->role) {
+            return false;
+        }
+
+        foreach ($roles as $role) {
+            if ($role instanceof UserRole && $this->role === $role) {
+                return true;
+            }
+
+            if (is_string($role)) {
+                if ($this->role->value === $role) {
+                    return true;
+                }
+                $legacy = UserRole::tryFromLegacy($role);
+                if ($legacy !== null && $this->role === $legacy) {
+                    return true;
+                }
+            }
+        }
+
+        return false;
     }
 
     // -------------------------------------------------------------------------

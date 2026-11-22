@@ -62,11 +62,11 @@ enum UserRole: string
     }
 
     /**
-     * Cek apakah peran ini dibatasi lingkup gudang/perusahaan (bukan Admin Platform).
+     * Cek apakah peran ini dibatasi lingkup gudang penugasan tertentu (Admin Gudang & Staff Gudang).
      */
     public function isWarehouseScoped(): bool
     {
-        return $this !== self::AdminPlatform;
+        return $this === self::AdminGudang || $this === self::StaffGudang;
     }
 
     /**
@@ -111,4 +111,3 @@ enum UserRole: string
         };
     }
 }
-
