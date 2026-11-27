@@ -2,9 +2,10 @@
 
 namespace App\Http\Controllers;
 
-use App\Enums\UserRole;
 use App\Models\Company;
 use App\Models\User;
+use App\Repositories\WarehouseRepository;
+use App\Services\UserRegistrationService;
 use App\Support\Tenant;
 use Illuminate\Auth\Events\PasswordReset;
 use Illuminate\Http\Request;
@@ -12,18 +13,21 @@ use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Password;
 use Illuminate\Support\Str;
-use StarDust\Read\EntryQuery;
-use StarDust\StarDust;
 
 class AuthController extends Controller
 {
+    public function __construct(
+        private readonly WarehouseRepository $warehouseRepository,
+        private readonly UserRegistrationService $registrationService,
+    ) {}
+
     /**
      * Tampilkan halaman login.
      */
     public function showLoginForm()
     {
         if (Auth::check()) {
-            return redirect()->route('inventory.index');
+            return redirect(Auth::user()->dashboardRoute());
         }
 
         return view('auth.login');
@@ -32,12 +36,26 @@ class AuthController extends Controller
     /**
      * Tampilkan form registrasi user baru (khusus Admin).
      */
-    public function showRegisterForm(StarDust $stardust)
+    public function showRegisterForm()
     {
-        $warehouses = $this->getWarehouseList($stardust);
-        $companies = Company::orderBy('name')->get();
+        $authUser = Auth::user();
+        $tenantId = Tenant::id();
+        $warehouses = $this->warehouseRepository->listForTenant($tenantId);
 
-        return view('auth.register', compact('warehouses', 'companies'));
+        if ($authUser?->isAdminGudang()) {
+            // Admin Gudang hanya melihat gudang penugasannya dan perusahaannya
+            $warehouses = $this->warehouseRepository->listForUser($authUser, $tenantId);
+            $companies = $authUser->company ? collect([$authUser->company]) : collect();
+        } elseif ($authUser?->isAdminPerusahaan()) {
+            // Admin Perusahaan hanya melihat perusahaan yang ia kelola
+            $companies = $authUser->managedCompanies()->orderBy('name')->get();
+        } else {
+            $companies = Company::orderBy('name')->get();
+        }
+
+        $allowedRoles = $this->registrationService->allowedRolesFor($authUser);
+
+        return view('auth.register', compact('warehouses', 'companies', 'allowedRoles'));
     }
 
     /**
@@ -45,10 +63,12 @@ class AuthController extends Controller
      */
     public function register(Request $request)
     {
-        $request->validate([
+        $authUser = Auth::user();
+
+        $validated = $request->validate([
             'name' => 'required|string|max:255',
             'email' => 'required|string|email|max:255|unique:users,email',
-            'role' => 'required|string|in:'.implode(',', UserRole::values()).',admin,staff',
+            'role' => 'required|string|in:'.$this->registrationService->allowedRoleValidationRule($authUser),
             'company_id' => 'nullable|integer|exists:companies,id',
             'id_warehouse' => 'nullable|integer',
         ], [
@@ -61,87 +81,28 @@ class AuthController extends Controller
             'company_id.exists' => 'Perusahaan yang dipilih tidak valid.',
         ]);
 
-        $roleEnum = UserRole::tryFromLegacy($request->role) ?? UserRole::StaffGudang;
-        $isPlatform = $roleEnum === UserRole::AdminPlatform;
-        $companyId = $isPlatform ? null : ($request->input('company_id') ?: Tenant::id());
-
-        $user = User::create([
-            'name' => $request->name,
-            'email' => $request->email,
-            'password' => Str::random(40),
-            'role' => $roleEnum,
-            'id_warehouse' => $request->id_warehouse ? (int) $request->id_warehouse : null,
-            'company_id' => $companyId,
-        ]);
-
+        $result = $this->registrationService->register($validated, $authUser);
+        $user = $result['user'];
         $roleLabel = $user->role_label;
+
         $message = "Pengguna baru {$user->name} ({$roleLabel}) berhasil didaftarkan!";
 
-        if ($user->isAdminPerusahaan() && $companyId) {
-            $user->managedCompanies()->syncWithoutDetaching([
-                $companyId => ['access_level' => 'manager'],
-            ]);
+        if ($user->isAdminPerusahaan() && $user->company_id) {
             $message = "Admin Perusahaan {$user->name} berhasil didaftarkan dan ditugaskan ke perusahaan terkait!";
-        } elseif ($request->filled('id_warehouse')) {
-            DB::table('warehouse_staff')->updateOrInsert(
-                [
-                    'warehouse_id' => (int) $request->id_warehouse,
-                    'user_id' => $user->id,
-                ],
-                [
-                    'role' => $user->role->value,
-                    'created_at' => now(),
-                    'updated_at' => now(),
-                ]
-            );
-        } elseif ($user->isWarehouseScoped()) {
+        } elseif ($user->isWarehouseScoped() && ! $user->id_warehouse) {
             $message = "Pengguna {$user->name} ({$roleLabel}) berhasil didaftarkan tanpa penugasan gudang. Anda dapat memberikan akses gudang di bawah ini.";
         }
 
-        // Kirim tautan atur password ke email user.
-        try {
-            $status = Password::sendResetLink(['email' => $user->email]);
-        } catch (\Throwable $e) {
-            report($e);
-            $status = null;
-        }
-
-        $message .= $status === Password::RESET_LINK_SENT
+        $message .= $result['resetLinkSent']
             ? " Tautan untuk mengatur password telah dikirim ke {$user->email}."
             : ' Namun email atur password gagal dikirim; minta pengguna memakai "Lupa password?" di halaman login.';
 
-        return redirect()->route('staff.index')
+        $targetRoute = $authUser?->isAdminPlatform()
+            ? route('platform.dashboard')
+            : ($authUser?->isAdminPerusahaan() ? route('company.dashboard') : route('staff.index'));
+
+        return redirect($targetRoute)
             ->with('success', $message);
-    }
-
-    /**
-     * Ambil daftar gudang dari StarDust Engine untuk pilihan dropdown.
-     */
-    private function getWarehouseList(StarDust $stardust)
-    {
-        try {
-            $tenantId = Tenant::id();
-            $models = $stardust->listModels($tenantId);
-            $gudangModel = collect($models)->firstWhere('name', config('stardust.warehouse_model_name', 'gudang'));
-
-            if (! $gudangModel) {
-                return collect();
-            }
-
-            $page = $stardust->read(new EntryQuery(
-                tenantId: $tenantId,
-                modelId: $gudangModel->modelId,
-            ));
-
-            return collect($page->rows)->map(function ($row) {
-                $obj = (object) array_merge(['id' => $row->id], $row->fields);
-                $obj->fields = $row->fields;
-
-                return $obj;
-            });
-        } catch (\Throwable $e) {
-            return collect();
-        }
     }
 
     /**
@@ -171,9 +132,17 @@ class AuthController extends Controller
                 } else {
                     session()->forget('active_warehouse');
                 }
+
+                // Admin Perusahaan: auto-pilih perusahaan jika hanya mengelola 1 perusahaan
+                if ($user->isAdminPerusahaan()) {
+                    $managed = $user->managedCompanies()->get();
+                    if ($managed->count() === 1) {
+                        session([Tenant::SESSION_KEY => $managed->first()->id]);
+                    }
+                }
             }
 
-            return redirect()->intended(route('inventory.index'))
+            return redirect()->intended($user->dashboardRoute())
                 ->with('success', "Selamat datang kembali, {$user->name}!");
         }
 

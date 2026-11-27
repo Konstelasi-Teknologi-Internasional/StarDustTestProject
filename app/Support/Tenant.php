@@ -18,8 +18,21 @@ class Tenant
         $user = auth()->user();
 
         if ($user) {
-            if ($user->isAdminPerusahaan() && session(self::SESSION_KEY)) {
-                return (int) session(self::SESSION_KEY);
+            if ($user->isAdminPerusahaan()) {
+                if (session(self::SESSION_KEY)) {
+                    return (int) session(self::SESSION_KEY);
+                }
+
+                $managed = $user->managedCompanies()->first();
+                if ($managed) {
+                    session([self::SESSION_KEY => $managed->id]);
+
+                    return (int) $managed->id;
+                }
+
+                if ($user->company_id) {
+                    return (int) $user->company_id;
+                }
             }
 
             if (! $user->isAdminPlatform() && $user->company_id) {

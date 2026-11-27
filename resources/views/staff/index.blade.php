@@ -8,26 +8,29 @@
         <h1 class="page-title">Akses Staff & Admin Gudang</h1>
         <p class="page-subtitle">Kelola penugasan pengguna yang berhak mengelola setiap gudang secara langsung</p>
     </div>
-    @if (Auth::user()?->isAdminPlatform())
-        <a href="{{ route('register') }}" class="btn btn-primary btn-sm" id="btn-add-staff-top">+ Registrasi User / Staff Baru</a>
+    @if (Auth::user()?->isAdminPerusahaan())
+        <a href="{{ route('register') }}?role=admin_gudang" class="btn btn-primary btn-sm" id="btn-add-staff-top">+ Tambah Admin / Staff Gudang</a>
+    @elseif (Auth::user()?->isAdminGudang())
+        <a href="{{ route('register') }}?role=staff_gudang" class="btn btn-primary btn-sm" id="btn-add-staff-top">+ Tambah Staff Gudang</a>
     @endif
 </div>
 
 @if (isset($unassignedStaff) && $unassignedStaff->isNotEmpty())
     <div class="panel" style="margin-bottom: 1.5rem; border-left: 4px solid #f59e0b;" id="unassigned-staff-panel">
-        <h3 style="margin-top: 0; margin-bottom: 0.5rem; font-size: 1rem; color: #b45309; display: flex; align-items: center; gap: 0.5rem;">
+        <h3 style="margin-top: 0; margin-bottom: 0.5rem; font-size: 1rem; color: #f59e0b; display: flex; align-items: center; gap: 0.5rem;">
             <span>⚠️</span> Pengguna Belum Memiliki Penugasan Gudang ({{ $unassignedStaff->count() }})
         </h3>
         <p style="font-size: 0.875rem; color: var(--text-muted); margin-bottom: 0.75rem;">
             Pengguna di bawah ini telah terdaftar tetapi belum memiliki gudang penugasan. Pilih nama mereka pada dropdown <strong>Kelola Akses Staff</strong> pada gudang yang sesuai di bawah lalu simpan.
         </p>
-        <div style="display: flex; flex-wrap: wrap; gap: 0.5rem;">
+        <ul style="margin: 0; padding-left: 1.25rem; display: flex; flex-direction: column; gap: 0.35rem; font-size: 0.875rem; color: var(--text-main);">
             @foreach ($unassignedStaff as $us)
-                <span style="background: #fffbeb; color: #b45309; border: 1px solid #fcd34d; padding: 0.35rem 0.75rem; border-radius: 6px; font-size: 0.85rem; font-weight: 500;">
-                    👤 {{ $us->name }} ({{ $us->role_label }}) &lt;{{ $us->email }}&gt;
-                </span>
+                <li>
+                    <span style="font-weight: 600;">{{ $us->name }}</span>
+                    <span style="color: var(--text-muted);">({{ $us->role_label }}) &lt;{{ $us->email }}&gt;</span>
+                </li>
             @endforeach
-        </div>
+        </ul>
     </div>
 @endif
 

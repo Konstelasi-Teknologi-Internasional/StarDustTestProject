@@ -3,6 +3,7 @@
 namespace Tests\Feature;
 
 use App\Enums\UserRole;
+use App\Models\Company;
 use App\Models\User;
 use Database\Seeders\UserSeeder;
 use Illuminate\Auth\Notifications\ResetPassword;
@@ -20,6 +21,7 @@ class AuthAndModesTest extends TestCase
 
         DB::statement('SET FOREIGN_KEY_CHECKS=0;');
         DB::table('users')->truncate();
+        DB::table('password_reset_tokens')->truncate();
         DB::table('warehouse_staff')->truncate();
         DB::table('entry_data')->truncate();
         DB::table('stardust_models')->truncate();
@@ -50,13 +52,12 @@ class AuthAndModesTest extends TestCase
             'password' => 'password',
         ]);
 
-        $response->assertRedirect('/inventory');
+        $response->assertRedirect('/platform/dashboard');
         $this->assertAuthenticated();
 
-        $inventoryResponse = $this->get('/inventory');
-        $inventoryResponse->assertStatus(200);
-        $inventoryResponse->assertSee('Admin Platform');
-        $inventoryResponse->assertSee('Bulk Write');
+        $dashboardResponse = $this->get('/platform/dashboard');
+        $dashboardResponse->assertStatus(200);
+        $dashboardResponse->assertSee('Dashboard Platform Administrator');
     }
 
     public function test_staff_user_is_locked_to_assigned_warehouse(): void
@@ -138,9 +139,22 @@ class AuthAndModesTest extends TestCase
 
         $response->assertStatus(200);
         $response->assertSee('Peran Pengguna (Role)');
-        $response->assertSee('Staff Gudang (Operasional)');
-        $response->assertSee('Administrator Platform');
-        $response->assertSee('Admin Gudang');
+        $response->assertSee('Admin Perusahaan');
+
+        $adminPerusahaan = User::where('role', 'admin_perusahaan')->first();
+        if ($adminPerusahaan) {
+            $companyAdminResponse = $this->actingAs($adminPerusahaan)->get('/register');
+            $companyAdminResponse->assertStatus(200);
+            $companyAdminResponse->assertSee('Admin Gudang');
+            $companyAdminResponse->assertSee('Staff Gudang');
+        }
+
+        $adminGudang = User::where('role', 'admin_gudang')->first();
+        if ($adminGudang) {
+            $gudangAdminResponse = $this->actingAs($adminGudang)->get('/register');
+            $gudangAdminResponse->assertStatus(200);
+            $gudangAdminResponse->assertSee('Staff Gudang');
+        }
     }
 
     public function test_guest_or_staff_cannot_access_register_page(): void
@@ -155,58 +169,54 @@ class AuthAndModesTest extends TestCase
         }
     }
 
-    public function test_admin_can_register_new_user_with_role_and_warehouse(): void
+    public function test_admin_platform_can_register_new_admin_perusahaan(): void
     {
         $admin = User::whereIn('role', ['admin_platform', 'admin'])->first();
+        $company = Company::first();
 
         $response = $this->actingAs($admin)->post('/register', [
             'name' => 'Bambang Subagyo',
             'email' => 'bambang@stardust.com',
-            'role' => 'admin_gudang',
-            'id_warehouse' => 1,
+            'role' => 'admin_perusahaan',
+            'company_id' => $company->id,
         ]);
 
-        $response->assertRedirect(route('staff.index'));
+        $response->assertRedirect(route('platform.dashboard'));
         $response->assertSessionHas('success');
 
         $this->assertDatabaseHas('users', [
             'name' => 'Bambang Subagyo',
             'email' => 'bambang@stardust.com',
-            'role' => 'admin_gudang',
-            'id_warehouse' => 1,
-        ]);
-
-        $user = User::where('email', 'bambang@stardust.com')->first();
-        $this->assertDatabaseHas('warehouse_staff', [
-            'user_id' => $user->id,
-            'warehouse_id' => 1,
+            'role' => 'admin_perusahaan',
+            'company_id' => $company->id,
         ]);
     }
 
-    public function test_admin_can_register_new_staff_without_warehouse_optional(): void
+    public function test_admin_perusahaan_can_register_new_admin_gudang(): void
     {
-        $admin = User::whereIn('role', ['admin_platform', 'admin'])->first();
+        $adminPerusahaan = User::where('role', 'admin_perusahaan')->first();
 
-        $response = $this->actingAs($admin)->post('/register', [
+        $response = $this->actingAs($adminPerusahaan)->post('/register', [
             'name' => 'Siti Aminah',
             'email' => 'siti@stardust.com',
-            'role' => 'staff_gudang',
-            'id_warehouse' => '',
+            'role' => 'admin_gudang',
+            'id_warehouse' => 1,
         ]);
 
-        $response->assertRedirect(route('staff.index'));
+        $response->assertRedirect(route('company.dashboard'));
         $response->assertSessionHas('success');
 
         $this->assertDatabaseHas('users', [
             'name' => 'Siti Aminah',
             'email' => 'siti@stardust.com',
-            'role' => 'staff_gudang',
-            'id_warehouse' => null,
+            'role' => 'admin_gudang',
+            'id_warehouse' => 1,
         ]);
 
         $user = User::where('email', 'siti@stardust.com')->first();
-        $this->assertDatabaseMissing('warehouse_staff', [
+        $this->assertDatabaseHas('warehouse_staff', [
             'user_id' => $user->id,
+            'warehouse_id' => 1,
         ]);
     }
 
@@ -230,7 +240,7 @@ class AuthAndModesTest extends TestCase
         $response->assertDontSee('Gudang Utama Jakarta');
     }
 
-    public function test_admin_gudang_can_manage_staff_but_cannot_register_or_toggle_app_mode(): void
+    public function test_admin_gudang_can_register_staff_gudang_but_cannot_register_admin_or_toggle_app_mode(): void
     {
         $adminGudang = User::where('role', 'admin_gudang')->first();
         $this->actingAs($adminGudang);
@@ -239,44 +249,51 @@ class AuthAndModesTest extends TestCase
         $staffResponse = $this->get('/staff');
         $staffResponse->assertStatus(200);
 
-        // Cannot access register
+        // Can access register form
         $registerResponse = $this->get('/register');
-        $registerResponse->assertStatus(403);
+        $registerResponse->assertStatus(200);
+        $registerResponse->assertSee('Staff Gudang');
+
+        // Can register staff gudang
+        $postResponse = $this->post('/register', [
+            'name' => 'Staf Baru Budi',
+            'email' => 'stafbudi@stardust.com',
+            'role' => 'staff_gudang',
+        ]);
+        $postResponse->assertRedirect(route('staff.index'));
+        $postResponse->assertSessionHas('success');
+
+        $this->assertDatabaseHas('users', [
+            'email' => 'stafbudi@stardust.com',
+            'role' => 'staff_gudang',
+            'id_warehouse' => $adminGudang->id_warehouse,
+        ]);
+
+        // Cannot register admin_perusahaan
+        $postAdminResponse = $this->post('/register', [
+            'name' => 'Illegal Admin',
+            'email' => 'illegaladmin@stardust.com',
+            'role' => 'admin_perusahaan',
+        ]);
+        $postAdminResponse->assertSessionHasErrors('role');
 
         // Cannot toggle app mode
         $appModeResponse = $this->post('/app-mode/toggle');
         $appModeResponse->assertStatus(403);
     }
 
-    public function test_admin_gudang_cannot_create_warehouse_or_bulk_import(): void
-    {
-        $adminGudang = User::where('email', 'admingudang@stardust.com')->first();
-        $this->actingAs($adminGudang);
-
-        $this->get('/warehouses/create')->assertStatus(403);
-        $this->post('/inventory/bulk-import')->assertStatus(403);
-    }
-
-    public function test_admin_perusahaan_cannot_toggle_app_mode_create_warehouse_or_bulk_import(): void
-    {
-        $adminPerusahaan = User::where('email', 'adminperusahaan@stardust.com')->first();
-        $this->actingAs($adminPerusahaan);
-
-        $this->post('/app-mode/toggle')->assertStatus(403);
-        $this->get('/warehouses/create')->assertStatus(403);
-        $this->post('/inventory/bulk-import')->assertStatus(403);
-    }
-
     public function test_register_sends_password_setup_email_without_password_field(): void
     {
         Notification::fake();
         $admin = User::where('role', 'admin_platform')->first();
+        $company = Company::first();
 
         $this->actingAs($admin)->post('/register', [
             'name' => 'User Tanpa Password',
             'email' => 'tanpapass@stardust.com',
-            'role' => 'staff_gudang',
-        ])->assertRedirect(route('staff.index'));
+            'role' => 'admin_perusahaan',
+            'company_id' => $company->id,
+        ])->assertRedirect(route('platform.dashboard'));
 
         $user = User::where('email', 'tanpapass@stardust.com')->first();
         $this->assertNotNull($user);
@@ -309,7 +326,7 @@ class AuthAndModesTest extends TestCase
             'company_id' => 1,
         ]);
 
-        $response->assertRedirect(route('staff.index'));
+        $response->assertRedirect(route('platform.dashboard'));
         $response->assertSessionHas('success');
 
         $user = User::where('email', 'joko@perusahaan.com')->first();

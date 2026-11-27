@@ -23,30 +23,51 @@
             </div>
 
             <nav class="nav-menu">
-                <a href="{{ route('inventory.index', ['warehouse' => session('active_warehouse', $navCurrentWarehouse->id ?? null)]) }}" class="nav-link {{ request()->routeIs('inventory.index') ? 'active' : '' }}" id="nav-inventory-link">
-                    Ledger Barang
-                </a>
-                <a href="{{ route('inventory.create', ['warehouse' => session('active_warehouse', $navCurrentWarehouse->id ?? null)]) }}" class="nav-link {{ request()->routeIs('inventory.create') ? 'active' : '' }}" id="nav-create-link">
-                    Registrasi Barang
-                </a>
-                @if ($authUser && ($authUser->isAdminPlatform() || $authUser->isAdminPerusahaan()))
-                    <a href="{{ route('companies.index') }}" class="nav-link {{ request()->routeIs('companies.*') ? 'active' : '' }}" id="nav-companies-link">
-                        Perusahaan
-                    </a>
-                @endif
                 @if ($authUser && $authUser->isAdminPlatform())
+                    <a href="{{ route('platform.dashboard') }}" class="nav-link {{ request()->routeIs('platform.dashboard') ? 'active' : '' }}" id="nav-platform-dashboard-link">
+                        Dashboard Platform
+                    </a>
+                    <a href="{{ route('companies.index') }}" class="nav-link {{ request()->routeIs('companies.*') ? 'active' : '' }}" id="nav-companies-link">
+                        Daftarkan Perusahaan
+                    </a>
+                    <a href="{{ route('register') }}" class="nav-link {{ request()->routeIs('register') ? 'active' : '' }}" id="nav-register-link">
+                        Daftarkan Admin Perusahaan
+                    </a>
+                @elseif ($authUser && $authUser->isAdminPerusahaan())
+                    <a href="{{ route('company.dashboard') }}" class="nav-link {{ request()->routeIs('company.dashboard') ? 'active' : '' }}" id="nav-company-dashboard-link">
+                        Dashboard Perusahaan
+                    </a>
                     <a href="{{ route('warehouses.create') }}" class="nav-link {{ request()->routeIs('warehouses.create') ? 'active' : '' }}" id="nav-create-warehouse-link">
                         Tambah Gudang
                     </a>
-                @endif
-                @if ($authUser && ($authUser->isAdminPlatform() || $authUser->isAdminPerusahaan() || $authUser->isAdminGudang()))
-                    <a href="{{ route('staff.index') }}" class="nav-link {{ request()->routeIs('staff.index') ? 'active' : '' }}" id="nav-staff-index-link">
-                        Atur Staff
+                    <a href="{{ route('register') }}?role=admin_gudang" class="nav-link {{ request()->routeIs('register') ? 'active' : '' }}" id="nav-register-link">
+                        Tambah Admin Gudang
                     </a>
-                @endif
-                @if ($authUser && ($authUser->isAdminPlatform() || $authUser->isAdminPerusahaan()))
-                    <a href="{{ route('register') }}" class="nav-link {{ request()->routeIs('register') ? 'active' : '' }}" id="nav-register-link">
-                        Tambah Staff / User
+                    <a href="{{ route('inventory.create', ['warehouse' => session('active_warehouse', $navCurrentWarehouse->id ?? null)]) }}" class="nav-link {{ request()->routeIs('inventory.create') ? 'active' : '' }}" id="nav-create-link">
+                        Tambah Barang
+                    </a>
+                    <a href="{{ route('inventory.index', ['warehouse' => session('active_warehouse', $navCurrentWarehouse->id ?? null)]) }}" class="nav-link {{ request()->routeIs('inventory.index') ? 'active' : '' }}" id="nav-inventory-link">
+                        Ledger Stok Barang
+                    </a>
+                    <a href="{{ route('staff.index') }}" class="nav-link {{ request()->routeIs('staff.index') ? 'active' : '' }}" id="nav-staff-index-link">
+                        Atur Staff Gudang
+                    </a>
+                @elseif ($authUser && $authUser->isAdminGudang())
+                    <a href="{{ route('inventory.index', ['warehouse' => session('active_warehouse', $navCurrentWarehouse->id ?? null)]) }}" class="nav-link {{ request()->routeIs('inventory.index') ? 'active' : '' }}" id="nav-inventory-link">
+                        Ledger Stok Barang
+                    </a>
+                    <a href="{{ route('inventory.create', ['warehouse' => session('active_warehouse', $navCurrentWarehouse->id ?? null)]) }}" class="nav-link {{ request()->routeIs('inventory.create') ? 'active' : '' }}" id="nav-create-link">
+                        Tambah Barang
+                    </a>
+                    <a href="{{ route('register') }}?role=staff_gudang" class="nav-link {{ request()->routeIs('register') ? 'active' : '' }}" id="nav-register-staff-link">
+                        Tambah Staff Gudang
+                    </a>
+                    <a href="{{ route('staff.index') }}" class="nav-link {{ request()->routeIs('staff.index') ? 'active' : '' }}" id="nav-staff-index-link">
+                        Atur Staff Gudang
+                    </a>
+                @else
+                    <a href="{{ route('inventory.index', ['warehouse' => session('active_warehouse', $navCurrentWarehouse->id ?? null)]) }}" class="nav-link {{ request()->routeIs('inventory.index') ? 'active' : '' }}" id="nav-inventory-link">
+                        Ledger Stok Barang
                     </a>
                 @endif
             </nav>
@@ -84,38 +105,51 @@
         <div class="warehouse-context-bar" id="warehouse-context-bar">
             <div class="warehouse-info">
                 <div style="display: flex; align-items: center; gap: 0.75rem;">
-                    @if ($navCurrentWarehouse)
+                    @if ($authUser && $authUser->isAdminPlatform())
+                        <div class="warehouse-name" style="color: #8b5cf6;">Sistem Multi-Tenant StarDust</div>
+                    @elseif ($navCurrentWarehouse)
                         <div class="warehouse-name">{{ $navCurrentWarehouse->name }}</div>
                     @else
                         <div class="warehouse-name" style="color: #f59e0b;">Belum Memiliki Gudang</div>
                     @endif
                 </div>
                 <div class="warehouse-meta">
-                    @if ($navCurrentWarehouse)
+                    @if ($authUser && $authUser->isAdminPlatform())
+                        Peran: Administrator Platform • Pendaftaran Perusahaan & Admin Perusahaan
+                    @elseif ($navCurrentWarehouse)
                         Kode: {{ $navCurrentWarehouse->code ?? '-' }} • Manajer: {{ $navCurrentWarehouse->manager ?? '-' }} • {{ $navCurrentWarehouse->location ?? '' }}
                     @else
                         Status: Staff Tanpa Penugasan Gudang • Hubungi Administrator untuk Penugasan Gudang
                     @endif
                 </div>
-                @if (!empty($navCompany))
+                @if (!empty($navCompany) && !($authUser && $authUser->isAdminPlatform()))
                     <div class="warehouse-meta">Perusahaan: {{ $navCompany->name }}</div>
                 @endif
             </div>
 
             <div style="display: flex; align-items: center; gap: 1rem;">
                 @if ($authUser && $authUser->isAdminPlatform())
-                    <form action="{{ route('inventory.index') }}" method="GET" class="warehouse-selector-form" id="warehouse-switch-form">
-                        <label for="warehouse-select" style="font-size: 0.85rem; color: var(--text-muted);">Pilih Gudang:</label>
-                        <select name="warehouse" id="warehouse-select" class="form-control" onchange="this.form.submit()" style="width: 200px;">
-                            @foreach ($navWarehouses as $w)
-                                <option value="{{ $w->id }}" {{ ($navCurrentWarehouse->id ?? null) == $w->id ? 'selected' : '' }}>
-                                    {{ $w->name }} @if(!empty($w->code)) ({{ $w->code }}) @endif
-                                </option>
-                            @endforeach
-                        </select>
-                    </form>
+                    <a href="{{ route('companies.index') }}" class="btn btn-secondary btn-sm" id="btn-top-companies">
+                        Kelola Perusahaan
+                    </a>
+                    <a href="{{ route('platform.dashboard') }}" class="btn btn-primary btn-sm" id="btn-top-platform-dashboard" style="background: #7c3aed; border-color: #6d28d9;">
+                        Dashboard Platform
+                    </a>
+                @elseif ($authUser && $authUser->isAdminPerusahaan())
+                    @if ($navWarehouses->count() > 0)
+                        <form action="{{ route('inventory.index') }}" method="GET" class="warehouse-selector-form" id="warehouse-switch-form">
+                            <label for="warehouse-select" style="font-size: 0.85rem; color: var(--text-muted);">Pilih Gudang:</label>
+                            <select name="warehouse" id="warehouse-select" class="form-control" onchange="this.form.submit()" style="width: 200px;">
+                                @foreach ($navWarehouses as $w)
+                                    <option value="{{ $w->id }}" {{ ($navCurrentWarehouse->id ?? null) == $w->id ? 'selected' : '' }}>
+                                        {{ $w->name }} @if(!empty($w->code)) ({{ $w->code }}) @endif
+                                    </option>
+                                @endforeach
+                            </select>
+                        </form>
+                    @endif
                     <a href="{{ route('warehouses.create') }}" class="btn btn-secondary btn-sm" id="btn-add-warehouse-top" title="Tambah Gudang Baru">
-                        Tambah Gudang
+                        + Gudang
                     </a>
                 @elseif ($navStaffWarehouses->count() > 0)
                     <form action="{{ route('inventory.index') }}" method="GET" class="warehouse-selector-form" id="staff-warehouse-switch-form">
