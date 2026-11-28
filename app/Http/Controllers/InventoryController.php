@@ -2,10 +2,13 @@
 
 namespace App\Http\Controllers;
 
-use App\Models\CustomFieldDefinition;
-use App\Support\SkuGenerator;
+use App\Repositories\InventoryStatsRepository;
+use App\Repositories\WarehouseRepository;
+use App\Services\Inventory\CustomFieldManager;
+use App\Services\Inventory\FakeInventoryGenerator;
+use App\Services\Inventory\StockMovementService;
 use App\Support\Tenant;
-use Faker\Factory as FakerFactory;
+use App\Support\TenantEntryStore;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
@@ -17,14 +20,20 @@ use StarDust\Read\Cursor;
 use StarDust\Read\EntryQuery;
 use StarDust\Read\SortDirection;
 use StarDust\Read\SortSpec;
-use StarDust\Slot\SlotReserver;
 use StarDust\StarDust;
 use StarDust\Write\BulkIngestOptions;
-use StarDust\Write\EntryPayload;
 
 class InventoryController extends Controller
 {
-    public function __construct(private readonly StarDust $stardust) {}
+    public function __construct(
+        private readonly StarDust $stardust,
+        private readonly WarehouseRepository $warehouseRepository,
+        private readonly CustomFieldManager $customFieldManager,
+        private readonly StockMovementService $stockMovementService,
+        private readonly FakeInventoryGenerator $fakeInventoryGenerator,
+        private readonly InventoryStatsRepository $statsRepository,
+        private readonly TenantEntryStore $entryStore,
+    ) {}
 
     private function tenantId(): int
     {
@@ -43,66 +52,27 @@ class InventoryController extends Controller
         return $model->modelId;
     }
 
-    private function loadWarehouses(int $tenantId, int $gudangModelId)
-    {
-        $page = $this->stardust->read(new EntryQuery(
-            tenantId: $tenantId,
-            modelId: $gudangModelId,
-            pageSize: 200,
-        ));
-
-        return collect($page->rows)->map(function ($row) {
-            return (object) array_merge(['id' => $row->id], $row->fields);
-        });
-    }
-
     private function resolveContext(Request $request): array
     {
         $tenantId = $this->tenantId();
-        $gudangModelId = $this->modelId($tenantId, config('stardust.warehouse_model_name', 'gudang'));
         $barangModelId = $this->modelId($tenantId, config('stardust.item_model_name', 'barang'));
-
-        $warehouses = $this->loadWarehouses($tenantId, $gudangModelId);
-
         $user = Auth::user();
 
-        if ($user && $user->isWarehouseScoped()) {
-            $staffWarehouseIds = DB::table('warehouse_staff')
-                ->where('user_id', $user->id)
-                ->pluck('warehouse_id')
-                ->map(fn ($id) => (int) $id)
-                ->toArray();
+        $warehouses = $user
+            ? $this->warehouseRepository->listForUser($user, $tenantId)
+            : $this->warehouseRepository->listForTenant($tenantId);
 
-            if (empty($staffWarehouseIds) && $user->id_warehouse) {
-                $staffWarehouseIds = [(int) $user->id_warehouse];
-            }
+        $requestedId = $request->input('warehouse', session('active_warehouse'));
+        $warehouseId = $requestedId !== null ? (int) $requestedId : null;
 
-            $allowedWarehouses = $warehouses->whereIn('id', $staffWarehouseIds)->values();
-
-            $requestedId = $request->input('warehouse', session('active_warehouse'));
-            $warehouseId = $requestedId !== null ? (int) $requestedId : null;
-
-            if ($allowedWarehouses->isEmpty()) {
-                $activeWarehouse = null;
-                $warehouseId = null;
-            } elseif ($warehouseId !== null && $allowedWarehouses->pluck('id')->contains($warehouseId)) {
-                $activeWarehouse = $allowedWarehouses->firstWhere('id', $warehouseId);
-            } else {
-                $activeWarehouse = $allowedWarehouses->first();
-                $warehouseId = $activeWarehouse->id ?? null;
-            }
-
-            $warehouses = $allowedWarehouses;
+        if ($warehouses->isEmpty()) {
+            $activeWarehouse = null;
+            $warehouseId = null;
+        } elseif ($warehouseId !== null && $warehouses->pluck('id')->contains($warehouseId)) {
+            $activeWarehouse = $warehouses->firstWhere('id', $warehouseId);
         } else {
-            $requestedId = $request->input('warehouse', session('active_warehouse'));
-            $warehouseId = $requestedId !== null ? (int) $requestedId : null;
-
-            $activeWarehouse = $warehouseId !== null ? $warehouses->firstWhere('id', $warehouseId) : null;
-
-            if (! $activeWarehouse) {
-                $activeWarehouse = $warehouses->first();
-                $warehouseId = $activeWarehouse->id ?? null;
-            }
+            $activeWarehouse = $warehouses->first();
+            $warehouseId = $activeWarehouse->id ?? null;
         }
 
         session(['active_warehouse' => $warehouseId]);
@@ -118,7 +88,7 @@ class InventoryController extends Controller
         [$tenantId, $modelId, $warehouseId, $activeWarehouse, $warehouses] = $this->resolveContext($request);
 
         $user = Auth::user();
-        $customFieldDefs = $this->getScopedCustomFieldDefinitions();
+        $customFieldDefs = $this->customFieldManager->getScopedDefinitions($user);
 
         if ($user && $user->isWarehouseScoped() && $activeWarehouse === null) {
             return view('inventory.index', [
@@ -220,49 +190,36 @@ class InventoryController extends Controller
             sort: $sortSpec
         );
 
-        $entryPage = $this->stardust->read($entryQuery);
+        $nextCursor = null;
+        try {
+            $entryPage = $this->stardust->read($entryQuery);
+            $items = collect($entryPage->rows)->map(function ($row) {
+                return (object) array_merge(['id' => $row->id], $row->fields);
+            });
+            $nextCursor = $entryPage->nextCursor?->opaque;
+        } catch (\Throwable $e) {
+            $items = $this->entryStore->read($tenantId, $modelId, 500)
+                ->filter(function ($item) use ($warehouseId, $search, $selectedCategories) {
+                    if ($warehouseId && (int) ($item->id_warehouse ?? 0) !== (int) $warehouseId) {
+                        return false;
+                    }
+                    if (! empty($selectedCategories) && ! in_array($item->category ?? '', $selectedCategories, true)) {
+                        return false;
+                    }
+                    if ($search !== '') {
+                        $haystack = strtolower(($item->name ?? '').' '.($item->sku ?? '').' '.($item->category ?? ''));
+                        if (! str_contains($haystack, strtolower($search))) {
+                            return false;
+                        }
+                    }
 
-        // Fetch uncapped stats & category filter options across all entries in active warehouse
-        $statsQuery = DB::table('entry_data')
-            ->where('tenant_id', $tenantId)
-            ->where('model_id', $modelId)
-            ->whereNull('deleted_at');
-
-        if ($warehouseId !== null) {
-            $statsQuery->whereRaw("JSON_UNQUOTE(JSON_EXTRACT(fields, '$.id_warehouse')) = ?", [(string) $warehouseId]);
+                    return true;
+                })
+                ->values();
         }
 
-        $allRows = $statsQuery->get(['fields']);
-
-        $totalItems = $allRows->count();
-        $totalStock = 0;
-        $totalValue = 0;
-        $lowStockCount = 0;
-        $categoryMap = [];
-
-        foreach ($allRows as $r) {
-            $f = json_decode($r->fields, true) ?? [];
-            $qty = (int) ($f['quantity'] ?? 0);
-            $price = (int) ($f['price'] ?? 0);
-            $minStock = (int) ($f['min_stock'] ?? 0);
-
-            if (! empty($f['category'])) {
-                $categoryMap[$f['category']] = true;
-            }
-
-            $totalStock += $qty;
-            $totalValue += ($qty * $price);
-            if ($qty <= $minStock) {
-                $lowStockCount++;
-            }
-        }
-
-        $categories = array_keys($categoryMap);
-        sort($categories);
-
-        $items = collect($entryPage->rows)->map(function ($row) {
-            return (object) array_merge(['id' => $row->id], $row->fields);
-        });
+        // Ambil uncapped stats & category filter options via repository
+        $statsData = $this->statsRepository->getWarehouseStats($tenantId, $modelId, $warehouseId);
 
         if ($lowStock) {
             $items = $items->filter(function ($item) {
@@ -270,18 +227,11 @@ class InventoryController extends Controller
             });
         }
 
-        $stats = [
-            'total_items' => $totalItems,
-            'total_stock' => $totalStock,
-            'total_value' => $totalValue,
-            'low_stock_count' => $lowStockCount,
-        ];
-
         return view('inventory.index', [
             'items' => $items,
-            'nextCursor' => $entryPage->nextCursor?->opaque,
-            'categories' => $categories,
-            'stats' => $stats,
+            'nextCursor' => $nextCursor,
+            'categories' => $statsData['categories'],
+            'stats' => $statsData['stats'],
             'currentSearch' => $search,
             'currentCategory' => $selectedCategories,
             'currentLowStock' => $lowStock,
@@ -295,25 +245,18 @@ class InventoryController extends Controller
         ]);
     }
 
-    private function getScopedCustomFieldDefinitions()
-    {
-        $user = Auth::user();
-
-        return CustomFieldDefinition::where(function ($query) use ($user) {
-            $query->whereNull('user_id');
-            if ($user && $user->id) {
-                $query->orWhere('user_id', $user->id);
-            }
-        })->get();
-    }
-
     /**
      * Show form to create new item.
      */
     public function create(Request $request)
     {
+        $user = Auth::user();
+        if ($user && $user->isAdminPlatform()) {
+            abort(403, 'Akses ditolak. Administrator Platform tidak mengelola inventaris barang.');
+        }
+
         [$tenantId, $modelId, $warehouseId, $activeWarehouse, $warehouses] = $this->resolveContext($request);
-        $customFieldDefs = $this->getScopedCustomFieldDefinitions();
+        $customFieldDefs = $this->customFieldManager->getScopedDefinitions($user);
 
         return view('inventory.create', compact('activeWarehouse', 'warehouses', 'warehouseId', 'customFieldDefs'));
     }
@@ -323,6 +266,11 @@ class InventoryController extends Controller
      */
     public function store(Request $request)
     {
+        $user = Auth::user();
+        if ($user && $user->isAdminPlatform()) {
+            abort(403, 'Akses ditolak. Administrator Platform tidak mengelola inventaris barang.');
+        }
+
         [$tenantId, $modelId, $warehouseId] = $this->resolveContext($request);
 
         $validated = $request->validate([
@@ -375,120 +323,18 @@ class InventoryController extends Controller
             $validated['expiry_date'] = date('Y-m-d H:i:s', strtotime($validated['expiry_date']));
         }
 
-        // Clean out nulls for extra dynamic fields
         $fields = array_filter($validated, fn ($val) => $val !== null && $val !== '');
         $fields['id_warehouse'] = $idWarehouse;
 
-        // Process defined custom fields
-        $customDefs = $this->getScopedCustomFieldDefinitions();
-        if ($request->has('custom_defined')) {
-            $defined = (array) $request->input('custom_defined');
-            foreach ($defined as $keyName => $valStr) {
-                if ($valStr !== null && $valStr !== '') {
-                    $slug = Str::slug($keyName, '_');
-                    $def = $customDefs->first(fn ($d) => $d->name === $slug || Str::slug($d->label, '_') === $slug);
-                    $type = $def ? $def->type : 'text';
-                    $this->ensureStarDustFieldSlot($slug, $type);
-                    $casted = $this->castCustomFieldValue($valStr, $type);
-                    if ($casted !== null) {
-                        $fields[$slug] = $casted;
-                    }
-                }
-            }
-        }
+        // Proses custom fields via CustomFieldManager
+        $customDefs = $this->customFieldManager->getScopedDefinitions(Auth::user());
+        $customFields = $this->customFieldManager->processRequestFields($request, $modelId, $customDefs);
+        $fields = array_merge($fields, $customFields);
 
-        // Process dynamic key-value pairs with user-selected data types
-        if ($request->has('custom_keys') && $request->has('custom_vals')) {
-            $keys = (array) $request->input('custom_keys');
-            $vals = (array) $request->input('custom_vals');
-            $types = (array) $request->input('custom_types', []);
-            foreach ($keys as $idx => $k) {
-                $keyName = Str::slug(trim((string) $k), '_');
-                $valStr = trim((string) ($vals[$idx] ?? ''));
-                $typeStr = strtolower(trim((string) ($types[$idx] ?? 'text')));
-
-                if (! empty($keyName) && $valStr !== '') {
-                    $this->ensureStarDustFieldSlot($keyName, $typeStr);
-                    $casted = $this->castCustomFieldValue($valStr, $typeStr);
-                    if ($casted !== null) {
-                        $fields[$keyName] = $casted;
-                    }
-                }
-            }
-        }
-
-        $payload = new EntryPayload(
-            tenantId: $tenantId,
-            modelId: $modelId,
-            fields: $fields
-        );
-
-        $result = $this->stardust->write($payload);
+        $entryId = $this->entryStore->write($tenantId, $modelId, $fields);
 
         return redirect()->route('inventory.index', ['warehouse' => $warehouseId])
-            ->with('success', "Barang '{$validated['name']}' berhasil disimpan ke StarDust Engine! (Entry ID: {$result->entryId})");
-    }
-
-    /**
-     * Daftarkan atribut custom ke schema StarDust dan alokasikan slot indeksnya (i_str_XX, i_int_XX, dll).
-     */
-    private function ensureStarDustFieldSlot(string $fieldName, string $fieldType): void
-    {
-        $slug = Str::slug($fieldName, '_');
-        if (empty($slug)) {
-            return;
-        }
-
-        $tenantId = $this->tenantId();
-        $barangModelId = $this->modelId($tenantId, config('stardust.item_model_name', 'barang'));
-
-        $declaredType = match (strtolower(trim($fieldType))) {
-            'number', 'numeric', 'float', 'double' => 'numeric',
-            'integer', 'int', 'boolean', 'bool' => 'int',
-            'date', 'datetime' => 'datetime',
-            default => 'string',
-        };
-
-        try {
-            $fieldId = $this->stardust->schemaBuilder()->defineField(
-                modelId: $barangModelId,
-                name: $slug,
-                declaredType: $declaredType,
-                isFilterable: true
-            );
-
-            $pdo = $this->stardust->pdo();
-            $reserver = new SlotReserver(
-                $pdo,
-                $this->stardust->config()->clock,
-                $this->stardust->logger()
-            );
-            $reserver->reserve($fieldId);
-        } catch (\Throwable $e) {
-            // Field sudah terdaftar atau slot sudah dialokasikan
-        }
-    }
-
-    /**
-     * Konversi nilai atribut custom sesuai dengan tipe data yang dipilih.
-     */
-    private function castCustomFieldValue(mixed $value, string $type): mixed
-    {
-        if ($value === null || $value === '') {
-            return null;
-        }
-
-        $type = strtolower(trim($type));
-
-        return match ($type) {
-            'number', 'numeric', 'integer', 'float' => is_numeric($value)
-                ? (str_contains((string) $value, '.') ? (float) $value : (int) $value)
-                : (int) $value,
-            'date' => date('Y-m-d', strtotime((string) $value)),
-            'datetime' => date('Y-m-d H:i:s', strtotime((string) $value)),
-            'boolean', 'bool' => filter_var($value, FILTER_VALIDATE_BOOLEAN),
-            default => (string) $value,
-        };
+            ->with('success', "Barang '{$validated['name']}' berhasil disimpan ke StarDust Engine! (Entry ID: {$entryId})");
     }
 
     /**
@@ -498,14 +344,14 @@ class InventoryController extends Controller
     {
         [$tenantId, $modelId, $warehouseId, $activeWarehouse, $warehouses] = $this->resolveContext($request);
 
-        $entry = $this->stardust->get($tenantId, $id);
+        $entry = $this->entryStore->get($tenantId, $id);
 
         if (! $entry) {
             abort(404, 'Barang tidak ditemukan di StarDust engine.');
         }
 
         $item = (object) array_merge(['id' => $entry->id], $entry->fields);
-        $customFieldDefs = $this->getScopedCustomFieldDefinitions();
+        $customFieldDefs = $this->customFieldManager->getScopedDefinitions(Auth::user());
 
         return view('inventory.show', compact('item', 'activeWarehouse', 'warehouses', 'warehouseId', 'customFieldDefs'));
     }
@@ -515,16 +361,21 @@ class InventoryController extends Controller
      */
     public function edit(Request $request, int $id)
     {
+        $user = Auth::user();
+        if ($user && $user->isAdminPlatform()) {
+            abort(403, 'Akses ditolak. Administrator Platform tidak mengelola inventaris barang.');
+        }
+
         [$tenantId, $modelId, $warehouseId, $activeWarehouse, $warehouses] = $this->resolveContext($request);
 
-        $entry = $this->stardust->get($tenantId, $id);
+        $entry = $this->entryStore->get($tenantId, $id);
 
         if (! $entry) {
             abort(404, 'Barang tidak ditemukan di StarDust engine.');
         }
 
         $item = (object) array_merge(['id' => $entry->id], $entry->fields);
-        $customFieldDefs = $this->getScopedCustomFieldDefinitions();
+        $customFieldDefs = $this->customFieldManager->getScopedDefinitions(Auth::user());
 
         return view('inventory.edit', compact('item', 'activeWarehouse', 'warehouses', 'warehouseId', 'customFieldDefs'));
     }
@@ -534,6 +385,11 @@ class InventoryController extends Controller
      */
     public function update(Request $request, int $id)
     {
+        $user = Auth::user();
+        if ($user && $user->isAdminPlatform()) {
+            abort(403, 'Akses ditolak. Administrator Platform tidak mengelola inventaris barang.');
+        }
+
         [$tenantId, $modelId, $warehouseId] = $this->resolveContext($request);
 
         $validated = $request->validate([
@@ -589,45 +445,12 @@ class InventoryController extends Controller
         $fields = array_filter($validated, fn ($val) => $val !== null && $val !== '');
         $fields['id_warehouse'] = $idWarehouse;
 
-        // Process defined custom fields
-        $customDefs = $this->getScopedCustomFieldDefinitions();
-        if ($request->has('custom_defined')) {
-            $defined = (array) $request->input('custom_defined');
-            foreach ($defined as $keyName => $valStr) {
-                if ($valStr !== null && $valStr !== '') {
-                    $slug = Str::slug($keyName, '_');
-                    $def = $customDefs->first(fn ($d) => $d->name === $slug || Str::slug($d->label, '_') === $slug);
-                    $type = $def ? $def->type : 'text';
-                    $this->ensureStarDustFieldSlot($slug, $type);
-                    $casted = $this->castCustomFieldValue($valStr, $type);
-                    if ($casted !== null) {
-                        $fields[$slug] = $casted;
-                    }
-                }
-            }
-        }
+        // Proses custom fields via CustomFieldManager
+        $customDefs = $this->customFieldManager->getScopedDefinitions(Auth::user());
+        $customFields = $this->customFieldManager->processRequestFields($request, $modelId, $customDefs);
+        $fields = array_merge($fields, $customFields);
 
-        // Process dynamic key-value pairs with user-selected data types
-        if ($request->has('custom_keys') && $request->has('custom_vals')) {
-            $keys = (array) $request->input('custom_keys');
-            $vals = (array) $request->input('custom_vals');
-            $types = (array) $request->input('custom_types', []);
-            foreach ($keys as $idx => $k) {
-                $keyName = Str::slug(trim((string) $k), '_');
-                $valStr = trim((string) ($vals[$idx] ?? ''));
-                $typeStr = strtolower(trim((string) ($types[$idx] ?? 'text')));
-
-                if (! empty($keyName) && $valStr !== '') {
-                    $this->ensureStarDustFieldSlot($keyName, $typeStr);
-                    $casted = $this->castCustomFieldValue($valStr, $typeStr);
-                    if ($casted !== null) {
-                        $fields[$keyName] = $casted;
-                    }
-                }
-            }
-        }
-
-        $this->stardust->updateEntry($tenantId, $id, $fields);
+        $this->entryStore->updateEntry($tenantId, $id, $fields);
 
         return redirect()->route('inventory.show', ['inventory' => $id, 'warehouse' => $warehouseId])
             ->with('success', "Barang '{$validated['name']}' berhasil diperbarui di StarDust Engine!");
@@ -638,24 +461,21 @@ class InventoryController extends Controller
      */
     public function stockIn(Request $request, int $id)
     {
-        [$tenantId] = $this->resolveContext($request);
+        $user = Auth::user();
+        if ($user && $user->isAdminPlatform()) {
+            abort(403, 'Akses ditolak. Administrator Platform tidak mengelola inventaris barang.');
+        }
+
+        [$tenantId, , $warehouseId] = $this->resolveContext($request);
 
         $amount = (int) $request->input('amount', 1);
-        if ($amount <= 0) {
-            $amount = 1;
+        $result = $this->stockMovementService->stockIn($tenantId, $id, $amount);
+
+        if (! $result['success']) {
+            return redirect()->back()->with('error', $result['message']);
         }
 
-        $entry = $this->stardust->get($tenantId, $id);
-        if (! $entry) {
-            return redirect()->back()->with('error', 'Barang tidak ditemukan di StarDust.');
-        }
-
-        $fields = $entry->fields;
-        $fields['quantity'] = ((int) ($fields['quantity'] ?? 0)) + $amount;
-
-        $this->stardust->updateEntry($tenantId, $id, $fields);
-
-        return redirect()->back()->with('success', "Stok barang '{$fields['name']}' berhasil ditambah (+{$amount}) di StarDust Engine!");
+        return redirect()->back()->with('success', $result['message']);
     }
 
     /**
@@ -663,29 +483,21 @@ class InventoryController extends Controller
      */
     public function stockOut(Request $request, int $id)
     {
-        [$tenantId] = $this->resolveContext($request);
+        $user = Auth::user();
+        if ($user && $user->isAdminPlatform()) {
+            abort(403, 'Akses ditolak. Administrator Platform tidak mengelola inventaris barang.');
+        }
+
+        [$tenantId, , $warehouseId] = $this->resolveContext($request);
 
         $amount = (int) $request->input('amount', 1);
-        if ($amount <= 0) {
-            $amount = 1;
+        $result = $this->stockMovementService->stockOut($tenantId, $id, $amount);
+
+        if (! $result['success']) {
+            return redirect()->back()->with('error', $result['message']);
         }
 
-        $entry = $this->stardust->get($tenantId, $id);
-        if (! $entry) {
-            return redirect()->back()->with('error', 'Barang tidak ditemukan di StarDust.');
-        }
-
-        $fields = $entry->fields;
-        $currentQty = (int) ($fields['quantity'] ?? 0);
-        if ($currentQty < $amount) {
-            return redirect()->back()->with('error', "Stok tidak mencukupi! Stok saat ini: {$currentQty}");
-        }
-
-        $fields['quantity'] = $currentQty - $amount;
-
-        $this->stardust->updateEntry($tenantId, $id, $fields);
-
-        return redirect()->back()->with('success', "Stok barang '{$fields['name']}' berhasil dikurangi (-{$amount}) di StarDust Engine!");
+        return redirect()->back()->with('success', $result['message']);
     }
 
     /**
@@ -708,58 +520,13 @@ class InventoryController extends Controller
         $delayMs = (int) ($validated['delay_ms'] ?? 0);
         $mode = $validated['mode'];
 
-        // Ambil kode gudang aktif supaya SKU dummy tetap konsisten formatnya
-        $gudangModelId = $this->modelId($tenantId, config('stardust.warehouse_model_name', 'gudang'));
-        $activeWh = $this->loadWarehouses($tenantId, $gudangModelId)->firstWhere('id', $warehouseId);
+        // Ambil kode gudang aktif via WarehouseRepository
+        $activeWh = $this->warehouseRepository->findInTenant($tenantId, $warehouseId);
         $warehouseCode = $activeWh->code ?? 'GEN';
 
-        $faker = FakerFactory::create('id_ID');
-        $categories = ['Elektronik', 'Aksesori', 'Peralatan Kantor', 'Bahan Konsumsi', 'Perawatan', 'Power & Battery', 'Logistik', 'Hardware Gudang', 'Kabel & Adaptor'];
-        $sequenceByCategory = [];
-        $payloads = [];
+        $payloads = $this->fakeInventoryGenerator->generate($tenantId, $modelId, $warehouseId, $warehouseCode, $count);
 
-        for ($i = 0; $i < $count; $i++) {
-            $category = $faker->randomElement($categories);
-            $sequenceByCategory[$category] = ($sequenceByCategory[$category] ?? 0) + 1;
-
-            $receivedAt = $faker->dateTimeBetween('-5 years', 'now')->format('Y-m-d H:i:s');
-            $expiryDate = $faker->dateTimeBetween('-3 years', '+5 years')->format('Y-m-d H:i:s');
-
-            $item = [
-                'id_warehouse' => $warehouseId,
-                'name' => ucfirst($faker->words(3, true)),
-                'sku' => SkuGenerator::generate($category, $warehouseCode, $sequenceByCategory[$category]),
-                'category' => $category,
-                'quantity' => $faker->numberBetween(0, 200),
-                'price' => $faker->numberBetween(15, 25000) * 1000,
-                'unit' => $faker->randomElement(['Pcs', 'Unit', 'Box', 'Botol', 'Bungkus', 'Karton', 'Set']),
-                'supplier' => $faker->company(),
-                'location' => 'Rak '.strtoupper($faker->lexify('?')).'-'.$faker->numberBetween(1, 20),
-                'min_stock' => $faker->numberBetween(2, 20),
-                'weight_kg' => $faker->randomFloat(2, 0.1, 45.0),
-                'volume_cbm' => $faker->randomFloat(3, 0.001, 1.5),
-                'received_at' => $receivedAt,
-                'expiry_date' => $expiryDate,
-                'description' => $faker->sentence(6),
-            ];
-
-            if ($faker->boolean(40)) {
-                $item['batch_number'] = 'BATCH-'.$faker->numerify('####-##');
-            }
-
-            if ($faker->boolean(40)) {
-                $item['serial_number'] = strtoupper($faker->bothify('SN-####-???'));
-            }
-
-            if ($faker->boolean(50)) {
-                $item['warranty_months'] = $faker->randomElement([6, 12, 24, 36]);
-            }
-
-            $payloads[] = new EntryPayload(tenantId: $tenantId, modelId: $modelId, fields: $item);
-        }
-
-        // --- Mode ASYNC: masuk antrian (stardust_import_jobs), diproses
-        //     oleh proses Reconciler yang jalan terpisah (`vendor/bin/stardust reconciler`).
+        // --- Mode ASYNC
         if ($mode === 'async') {
             try {
                 $jobId = $this->stardust->submitBulkWrite($tenantId, $payloads);
@@ -771,8 +538,10 @@ class InventoryController extends Controller
             }
         }
 
-        // --- Mode SYNC: langsung ditulis saat itu juga, dibagi per-chunk.
+        // --- Mode SYNC
         try {
+            app(\App\Support\TenantProvisioner::class)->ensureModelSlots($tenantId, $modelId);
+
             $options = new BulkIngestOptions(chunkSize: $chunkSize, interChunkDelayMicros: $delayMs * 1000);
             $result = $this->stardust->bulkWrite($payloads, $options);
 

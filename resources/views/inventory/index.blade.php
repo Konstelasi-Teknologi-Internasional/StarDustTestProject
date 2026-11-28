@@ -8,7 +8,7 @@
         <p class="page-subtitle">Sistem manajemen barang & stok gudang berbasis StarDust Engine</p>
     </div>
     <div style="display: flex; gap: 0.75rem;">
-        @if (Auth::user()?->isAdmin())
+        @if (Auth::user()?->isAdminPerusahaan() || Auth::user()?->isAdminGudang())
             <details style="display: inline-block;">
                 <summary class="btn btn-secondary" id="btn-bulk-import" style="cursor: pointer; list-style: none;">
                     Bulk Write
@@ -38,9 +38,9 @@
                 </form>
             </details>
         @endif
-        @if ($activeWarehouse)
+        @if ($activeWarehouse && !Auth::user()?->isAdminPlatform())
             <a href="{{ route('inventory.create') }}" class="btn btn-primary" id="btn-add-item">
-                Registrasi Barang Baru
+                + Tambah Barang
             </a>
         @endif
     </div>
@@ -289,16 +289,20 @@
                             @endif
                         </td>
                         <td>
-                            <div class="stock-stepper">
-                                <form action="{{ route('inventory.stock-out', $item->id) }}" method="POST" style="display:inline;">
-                                    @csrf
-                                    <button type="submit" class="stepper-btn" title="Kurangi Stok (-1)" id="btn-stock-minus-{{ $item->id }}">-</button>
-                                </form>
-                                <form action="{{ route('inventory.stock-in', $item->id) }}" method="POST" style="display:inline;">
-                                    @csrf
-                                    <button type="submit" class="stepper-btn" title="Tambah Stok (+1)" id="btn-stock-plus-{{ $item->id }}">+</button>
-                                </form>
-                            </div>
+                            @if (!Auth::user()?->isAdminPlatform())
+                                <div class="stock-stepper">
+                                    <form action="{{ route('inventory.stock-out', $item->id) }}" method="POST" style="display:inline;">
+                                        @csrf
+                                        <button type="submit" class="stepper-btn" title="Kurangi Stok (-1)" id="btn-stock-minus-{{ $item->id }}">-</button>
+                                    </form>
+                                    <form action="{{ route('inventory.stock-in', $item->id) }}" method="POST" style="display:inline;">
+                                        @csrf
+                                        <button type="submit" class="stepper-btn" title="Tambah Stok (+1)" id="btn-stock-plus-{{ $item->id }}">+</button>
+                                    </form>
+                                </div>
+                            @else
+                                <span style="color: var(--text-dim);">-</span>
+                            @endif
                         </td>
                         <td>
                             <span>Rp {{ number_format((int)($item->price ?? 0), 0, ',', '.') }}</span>
@@ -380,7 +384,7 @@
 
                                 $extraAttrs = [];
                                 foreach ((array)$item as $k => $v) {
-                                    if (!in_array($k, $knownKeys) && $v !== null && $v !== '') {
+                                    if (!in_array($k, $knownKeys) && $v !== null && $v !== '' && !is_array($v) && !is_object($v)) {
                                         $extraAttrs[$k] = $v;
                                     }
                                 }
@@ -390,7 +394,7 @@
                                 <div style="display: flex; flex-direction: column; gap: 0.25rem;">
                                     @foreach($extraAttrs as $eKey => $eVal)
                                         <span style="font-size: 0.725rem; background: #1e293b; color: #e2e8f0; padding: 2px 6px; border-radius: 4px; font-family: var(--font-mono); border: 1px solid #334155;" title="Atribut Custom Dynamic">
-                                            <strong style="color: #f59e0b;">{{ ucwords(str_replace(['_', '-'], ' ', $eKey)) }}:</strong> {{ is_bool($eVal) ? ($eVal ? 'Ya' : 'Tidak') : $eVal }}
+                                            <strong style="color: #f59e0b;">{{ ucwords(str_replace(['_', '-'], ' ', $eKey)) }}:</strong> {{ is_bool($eVal) ? ($eVal ? 'Ya' : 'Tidak') : (is_array($eVal) || is_object($eVal) ? json_encode($eVal) : $eVal) }}
                                         </span>
                                     @endforeach
                                 </div>
@@ -403,10 +407,12 @@
                                 <a href="{{ route('inventory.show', $item->id) }}" class="btn btn-secondary btn-sm" id="btn-show-{{ $item->id }}">
                                     Detail
                                 </a>
-                                <a href="{{ route('inventory.edit', $item->id) }}" class="btn btn-secondary btn-sm" id="btn-edit-{{ $item->id }}">
-                                    Edit
-                                </a>
-                                @if (Auth::user()?->isAdmin())
+                                @if (!Auth::user()?->isAdminPlatform())
+                                    <a href="{{ route('inventory.edit', $item->id) }}" class="btn btn-secondary btn-sm" id="btn-edit-{{ $item->id }}">
+                                        Edit
+                                    </a>
+                                @endif
+                                @if (Auth::user()?->isAdminPerusahaan() || Auth::user()?->isAdminGudang())
                                     <form action="{{ route('inventory.destroy', $item->id) }}" method="POST" style="display: inline;" onsubmit="return confirm('Hapus barang ini dari StarDust Engine?');" id="form-delete-{{ $item->id }}">
                                         @csrf
                                         @method('DELETE')

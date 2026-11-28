@@ -3,7 +3,6 @@
 namespace App\Support;
 
 use App\Models\CustomFieldDefinition;
-use Illuminate\Support\Facades\DB;
 use StarDust\Schema\FieldDefinition;
 use StarDust\Slot\SlotReserver;
 use StarDust\StarDust;
@@ -13,18 +12,13 @@ class TenantProvisioner
     public function __construct(private readonly StarDust $stardust) {}
 
     /**
-     * Daftarkan model gudang & barang untuk satu tenant (idempotent).
+     * Daftarkan model gudang & barang untuk satu tenant (idempotent)
+     * dan pastikan seluruh field filterable memiliki slot di StarDust.
      *
      * @return array<string,int> [nama_model => modelId]
      */
     public function provision(int $tenantId): array
     {
-        $reserver = new SlotReserver(
-            $this->stardust->pdo(),
-            $this->stardust->config()->clock,
-            $this->stardust->logger()
-        );
-
         $existing = collect($this->stardust->listModels($tenantId));
         $ids = [];
 
@@ -37,17 +31,61 @@ class TenantProvisioner
             $found = $existing->firstWhere('name', $name);
 
             if ($found) {
-                $ids[$name] = $found->modelId;
-
-                continue;
+                $modelId = $found->modelId;
+            } else {
+                $summary = $this->stardust->schemaBuilder()->createModel($tenantId, $name, $fields);
+                $modelId = $summary->modelId;
             }
 
-            $summary = $this->stardust->schemaBuilder()->createModel($tenantId, $name, $fields);
-            $this->reserveFilterableSlots($reserver, $summary, $fields);
-            $ids[$name] = $summary->modelId;
+            $this->ensureModelSlots($tenantId, $modelId);
+            $ids[$name] = $modelId;
         }
 
         return $ids;
+    }
+
+    /**
+     * Pastikan seluruh field filterable milik model sudah ter-assign ke slot.
+     * Jika kapasitas page yang ada penuh, panggil Watcher StarDust untuk
+     * membuat page baru lalu ulangi reservasi lewat SlotReserver.
+     */
+    public function ensureModelSlots(int $tenantId, int $modelId): void
+    {
+        $description = $this->stardust->describeModel($tenantId, $modelId);
+        if (! $description) {
+            return;
+        }
+
+        $unmapped = array_values(array_filter(
+            $description->fields,
+            static fn ($field): bool => $field->isFilterable && ! $field->isIndexed
+        ));
+
+        if ($unmapped === []) {
+            return;
+        }
+
+        $reserver = new SlotReserver(
+            $this->stardust->pdo(),
+            $this->stardust->config()->clock,
+            $this->stardust->logger()
+        );
+
+        $needsProvision = [];
+        foreach ($unmapped as $fieldDesc) {
+            $assignment = $reserver->reserve($fieldDesc->fieldId);
+            if ($assignment === null) {
+                $needsProvision[] = $fieldDesc;
+            }
+        }
+
+        if ($needsProvision !== []) {
+            $this->stardust->watcher()->tick();
+
+            foreach ($needsProvision as $fieldDesc) {
+                $reserver->reserve($fieldDesc->fieldId);
+            }
+        }
     }
 
     private function warehouseFields(): array
@@ -93,33 +131,10 @@ class TenantProvisioner
                 };
                 $fields[] = new FieldDefinition($cdef->name, $declaredType, isFilterable: true);
             }
-        } catch (\Throwable $e) {
+        } catch (\Throwable) {
             // tabel custom field belum ada
         }
 
         return $fields;
-    }
-
-    private function reserveFilterableSlots(SlotReserver $reserver, $modelSummary, array $fields): void
-    {
-        foreach ($fields as $field) {
-            if (! $field->isFilterable) {
-                continue;
-            }
-
-            try {
-                $fieldId = $modelSummary->fieldId($field->name);
-                $alreadyAssigned = DB::table('stardust_slot_assignments')
-                    ->where('field_id', $fieldId)
-                    ->whereIn('status', ['assigned', 'ready', 'backfilling'])
-                    ->exists();
-
-                if (! $alreadyAssigned) {
-                    $reserver->reserve($fieldId);
-                }
-            } catch (\Throwable $e) {
-                // sama seperti perilaku command lama
-            }
-        }
     }
 }
